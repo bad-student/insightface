@@ -55,23 +55,45 @@ def cosine_warmup_lr(step: int, total_steps: int, warmup_steps: int, base_lr: fl
 
 
 def count_params_and_macs(model: torch.nn.Module) -> Dict[str, float]:
+    """零副作用统计参数量与 MACs（避免 thop 往 state_dict 注入 total_ops/total_params）。"""
     params_m = sum(p.numel() for p in model.parameters()) / 1e6
-    flops_m = -1.0
-    try:
-        from thop import profile
+    total_macs = [0]
+    hooks = []
 
-        model_eval = model
-        was_training = model_eval.training
-        model_eval.eval()
-        device = next(model_eval.parameters()).device
+    def conv2d_hook(m: torch.nn.Conv2d, _inp, out):
+        _, c_out, h_out, w_out = out.shape
+        k_h, k_w = m.kernel_size
+        total_macs[0] += h_out * w_out * c_out * (m.in_channels // m.groups) * k_h * k_w
+
+    def conv1d_hook(m: torch.nn.Conv1d, _inp, out):
+        _, c_out, l_out = out.shape
+        total_macs[0] += l_out * c_out * (m.in_channels // m.groups) * m.kernel_size[0]
+
+    def linear_hook(m: torch.nn.Linear, _inp, _out):
+        total_macs[0] += m.in_features * m.out_features
+
+    for m in model.modules():
+        if isinstance(m, torch.nn.Conv2d):
+            hooks.append(m.register_forward_hook(conv2d_hook))
+        elif isinstance(m, torch.nn.Conv1d):
+            hooks.append(m.register_forward_hook(conv1d_hook))
+        elif isinstance(m, torch.nn.Linear):
+            hooks.append(m.register_forward_hook(linear_hook))
+
+    was_training = model.training
+    model.eval()
+    try:
+        device = next(model.parameters()).device
         dummy = torch.randn(1, 3, 112, 112, device=device)
-        macs, _ = profile(model_eval, inputs=(dummy,), verbose=False)
-        flops_m = macs / 1e6
+        with torch.no_grad():
+            model(dummy)
+    finally:
+        for h in hooks:
+            h.remove()
         if was_training:
-            model_eval.train()
-    except Exception:
-        pass
-    return {"params_m": params_m, "flops_m": flops_m}
+            model.train()
+
+    return {"params_m": params_m, "flops_m": total_macs[0] / 1e6}
 
 
 def append_results_csv(csv_path: str, row: Dict[str, object]) -> None:
@@ -216,18 +238,22 @@ def main():
         # 验证（每个 val_every 或最后一个 epoch 必跑）
         if (epoch % args.val_every == 0) or (epoch == args.epochs):
             metrics = verifier.eval_torch(backbone, device, batch_size=128)
-            score = 0.5 * (metrics.get("cfp_fp", 0.0) + metrics.get("agedb_30", 0.0))
-            if score == 0.0 and metrics:
-                score = float(np.mean(list(metrics.values())))
+            if metrics:
+                score = 0.5 * (metrics.get("cfp_fp", 0.0) + metrics.get("agedb_30", 0.0))
+                if score == 0.0:
+                    score = float(np.mean(list(metrics.values())))
 
-            msg = " | ".join(f"{k}: {v * 100:.2f}%" for k, v in metrics.items())
-            logger.info(f"[Val E{epoch:02d}] {msg} | avg_hard: {score * 100:.2f}%")
+                msg = " | ".join(f"{k}: {v * 100:.2f}%" for k, v in metrics.items())
+                logger.info(f"[Val E{epoch:02d}] {msg} | avg_hard: {score * 100:.2f}%")
 
-            if score > best_score:
-                best_score = score
-                best_metrics = dict(metrics)
+                if score > best_score:
+                    best_score = score
+                    best_metrics = dict(metrics)
+                    torch.save(backbone.state_dict(), os.path.join(output_dir, "best.pt"))
+                    logger.info(f"  -> New best saved (avg_hard={best_score * 100:.2f}%)")
+            elif epoch == args.epochs:
                 torch.save(backbone.state_dict(), os.path.join(output_dir, "best.pt"))
-                logger.info(f"  -> New best saved (avg_hard={best_score * 100:.2f}%)")
+                logger.info("  -> No validation bins found; saved final weights as best.pt")
 
     elapsed_min = (time.perf_counter() - t_start) / 60.0
     logger.info(f"Training finished in {elapsed_min:.1f} min. Best avg_hard: {best_score * 100:.2f}%")

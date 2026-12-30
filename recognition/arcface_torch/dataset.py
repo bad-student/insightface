@@ -93,7 +93,7 @@ class FaceRecordDataset(Dataset):
         # 读取 key=0 元数据：header0 = (img_end, id_end)
         if 0 in self.record.offsets:
             flag, labels, _ = self.record.unpack(self.record.read_idx(0))
-            if flag > 0:
+            if flag >= 2:
                 img_end, id_end = int(labels[0]), int(labels[1])
                 self.img_indices = list(range(1, img_end))
                 self.num_classes = id_end - img_end
@@ -137,6 +137,7 @@ def build_train_dataset(root_dir: str) -> Tuple[Dataset, int]:
         return ds, ds.num_classes
 
     transform = transforms.Compose([
+        transforms.Resize((112, 112)),
         transforms.RandomHorizontalFlip(),
         transforms.ToTensor(),
         transforms.Normalize(mean=[0.5, 0.5, 0.5], std=[0.5, 0.5, 0.5]),

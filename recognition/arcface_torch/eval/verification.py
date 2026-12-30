@@ -21,8 +21,8 @@ from sklearn.model_selection import KFold
 import torch
 
 
-def load_bin(path: str, image_size: Tuple[int, int] = (112, 112)) -> Tuple[List[np.ndarray], np.ndarray]:
-    """加载 InsightFace .bin 验证集，返回 ([orig_imgs, flip_imgs], issame_array)。"""
+def load_bin(path: str, image_size: Tuple[int, int] = (112, 112)) -> Tuple[np.ndarray, np.ndarray]:
+    """加载 InsightFace .bin 验证集，以 uint8 仅存原图以节省 8x 内存（推理时再在线归一化与翻转）。"""
     try:
         with open(path, "rb") as f:
             bins, issame_list = pickle.load(f)
@@ -31,20 +31,16 @@ def load_bin(path: str, image_size: Tuple[int, int] = (112, 112)) -> Tuple[List[
             bins, issame_list = pickle.load(f, encoding="bytes")
 
     n = len(issame_list) * 2
-    orig = np.empty((n, 3, image_size[0], image_size[1]), dtype=np.float32)
-    flip = np.empty((n, 3, image_size[0], image_size[1]), dtype=np.float32)
+    imgs = np.empty((n, 3, image_size[0], image_size[1]), dtype=np.uint8)
 
     for i in range(n):
         img = Image.open(io.BytesIO(bins[i])).convert("RGB")
         if img.size != (image_size[1], image_size[0]):
             img = img.resize((image_size[1], image_size[0]), Image.BILINEAR)
-        arr = np.asarray(img, dtype=np.float32)  # [H, W, 3]
-        arr = (arr / 255.0 - 0.5) / 0.5
-        arr = arr.transpose(2, 0, 1)  # [3, H, W]
-        orig[i] = arr
-        flip[i] = arr[:, :, ::-1]
+        arr = np.asarray(img, dtype=np.uint8)  # [H, W, 3]
+        imgs[i] = arr.transpose(2, 0, 1)       # [3, H, W]
 
-    return [orig, flip], np.asarray(issame_list, dtype=bool)
+    return imgs, np.asarray(issame_list, dtype=bool)
 
 
 def _calculate_accuracy(threshold: float, dist: np.ndarray, actual_issame: np.ndarray) -> float:
@@ -83,33 +79,36 @@ def _l2_normalize(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
 
 
 def evaluate_dataset(
-    data_list: List[np.ndarray],
+    imgs: np.ndarray,
     issame: np.ndarray,
     infer_fn: Callable[[np.ndarray], np.ndarray],
     batch_size: int = 128,
 ) -> Tuple[float, float, float]:
-    """用统一推理回调评测单个验证集，返回 (acc_flip, std, infer_seconds)。"""
-    emb_list = []
+    """用统一推理回调评测单个验证集（按 batch 在线归一化与水平翻转），返回 (acc_flip, std, infer_seconds)。"""
+    n = imgs.shape[0]
+    orig_chunks = []
+    flip_chunks = []
     t0 = time.perf_counter()
-    for imgs in data_list:
-        n = imgs.shape[0]
-        chunks = []
-        for start in range(0, n, batch_size):
-            batch = imgs[start : start + batch_size]
-            chunks.append(infer_fn(batch))
-        emb_list.append(np.concatenate(chunks, axis=0))
+    for start in range(0, n, batch_size):
+        raw = imgs[start : start + batch_size]
+        batch = (raw.astype(np.float32) / 255.0 - 0.5) / 0.5
+        batch_flip = np.ascontiguousarray(batch[:, :, :, ::-1])
+        orig_chunks.append(infer_fn(batch))
+        flip_chunks.append(infer_fn(batch_flip))
     elapsed = time.perf_counter() - t0
 
-    embeddings = _l2_normalize(emb_list[0] + emb_list[1])
+    emb_orig = np.concatenate(orig_chunks, axis=0)
+    emb_flip = np.concatenate(flip_chunks, axis=0)
+    embeddings = _l2_normalize(emb_orig + emb_flip)
     acc, std = evaluate_embeddings(embeddings, issame)
     return acc, std, elapsed
 
 
 class Verifier:
-    """在内存中缓存多个 .bin 验证集，训练过程中反复调用无需重复解码。"""
+    """在内存中缓存多个 .bin 验证集（uint8 原图，仅占 ~2.3GB），训练过程中反复调用无需重复解码。"""
 
     def __init__(self, data_dir: str, targets: List[str]):
-        self.datasets: Dict[str, Tuple[List[np.ndarray], np.ndarray]] = {}
+        self.datasets: Dict[str, Tuple[np.ndarray, np.ndarray]] = {}
         for name in targets:
             path = os.path.join(data_dir, f"{name}.bin")
             if os.path.exists(path):
@@ -127,18 +126,18 @@ class Verifier:
             return backbone(x).float().cpu().numpy()
 
         results: Dict[str, float] = {}
-        for name, (data_list, issame) in self.datasets.items():
-            acc, _, _ = evaluate_dataset(data_list, issame, _infer, batch_size=batch_size)
+        for name, (imgs, issame) in self.datasets.items():
+            acc, _, _ = evaluate_dataset(imgs, issame, _infer, batch_size=batch_size)
             results[name] = acc
 
         if was_training:
             backbone.train()
         return results
 
-    def eval_onnx(self, onnx_path: str, batch_size: int = 1) -> Dict[str, float]:
+    def eval_onnx(self, onnx_path: str, batch_size: int = 1, provider: str = "CPUExecutionProvider") -> Dict[str, float]:
         import onnxruntime as ort
 
-        sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        sess = ort.InferenceSession(onnx_path, providers=[provider])
         inp_name = sess.get_inputs()[0].name
         # 若 ONNX 为静态 batch=1，则按单张循环推理
         static_bs = sess.get_inputs()[0].shape[0]
@@ -151,9 +150,10 @@ class Verifier:
             return sess.run(None, {inp_name: batch_np})[0]
 
         results: Dict[str, float] = {}
-        for name, (data_list, issame) in self.datasets.items():
-            acc, _, _ = evaluate_dataset(data_list, issame, _infer, batch_size=eff_bs)
+        for name, (imgs, issame) in self.datasets.items():
+            acc, _, elapsed = evaluate_dataset(imgs, issame, _infer, batch_size=eff_bs)
             results[name] = acc
+            print(f"  [ONNX] {name:10s}: {acc * 100:.2f}% ({elapsed:.1f}s)", flush=True)
         return results
 
 
@@ -170,12 +170,13 @@ def main():
     parser.add_argument("--weights", type=str, default=None, help="Path to .pt weights (for PyTorch mode)")
     parser.add_argument("--reparam", action="store_true", help="Call reparameterize() before PyTorch eval")
     parser.add_argument("--onnx", type=str, default=None, help="Path to .onnx model (for ONNX Runtime mode)")
+    parser.add_argument("--provider", type=str, default="CPUExecutionProvider", help="ONNX Runtime execution provider")
     parser.add_argument("--batch-size", type=int, default=128)
     args = parser.parse_args()
 
     verifier = Verifier(args.data, args.targets)
     if args.onnx:
-        results = verifier.eval_onnx(args.onnx, batch_size=args.batch_size)
+        results = verifier.eval_onnx(args.onnx, batch_size=args.batch_size, provider=args.provider)
     else:
         if not args.network or not args.weights:
             raise ValueError("Specify either --onnx OR both --network and --weights")

@@ -61,7 +61,7 @@ class MobileFaceNetAblation(nn.Module):
         self.variant = variant
         self.fp16 = fp16
 
-        act = "prelu" if variant in ("b1_mbf", "b2_fused", "b3_dsconv", "b7_se", "b7_eca", "b7_ca", "b8_gap") else "relu"
+        act = "prelu" if variant in ("b1_mbf", "b2_fused", "b3_dsconv", "b5b_mobileone", "b7_se", "b7_eca", "b7_ca", "b8_gap") else "relu"
 
         # 1. 统一 Stem：112x112 -> 56x56, c=64 (~7.23 MFLOPs)
         self.stem = nn.Sequential(
@@ -163,17 +163,17 @@ class MobileFaceNetAblation(nn.Module):
             last_c = 128
 
         elif variant == "b5b_mobileone":
-            # MobileOne 块，与 b3_dsconv 通道深度完全一致（合并后与 b3 推理图完全相同: ~224 MFLOPs）
+            # MobileOne 块，与 b3_dsconv 通道深度及激活函数完全一致（合并后与 b3 推理图完全相同: ~224 MFLOPs）
             c1, c2, c3 = 148, 296, 296
-            layers.append(MobileOneBlock(64, c1, stride=2, num_branches=2, act="relu"))
+            layers.append(MobileOneBlock(64, c1, stride=2, num_branches=2, act=act))
             for _ in range(4):
-                layers.append(MobileOneBlock(c1, c1, stride=1, num_branches=2, act="relu"))
-            layers.append(MobileOneBlock(c1, c2, stride=2, num_branches=2, act="relu"))
+                layers.append(MobileOneBlock(c1, c1, stride=1, num_branches=2, act=act))
+            layers.append(MobileOneBlock(c1, c2, stride=2, num_branches=2, act=act))
             for _ in range(6):
-                layers.append(MobileOneBlock(c2, c2, stride=1, num_branches=2, act="relu"))
-            layers.append(MobileOneBlock(c2, c3, stride=2, num_branches=2, act="relu"))
+                layers.append(MobileOneBlock(c2, c2, stride=1, num_branches=2, act=act))
+            layers.append(MobileOneBlock(c2, c3, stride=2, num_branches=2, act=act))
             for _ in range(2):
-                layers.append(MobileOneBlock(c3, c3, stride=1, num_branches=2, act="relu"))
+                layers.append(MobileOneBlock(c3, c3, stride=1, num_branches=2, act=act))
             last_c = c3
 
         elif variant == "b6_ghost":
@@ -212,7 +212,9 @@ class MobileFaceNetAblation(nn.Module):
 
     @torch.no_grad()
     def reparameterize(self) -> None:
-        """将所有支持重参数化的子模块合并为部署态（调用前请先 model.eval()）。"""
+        """将所有支持重参数化的子模块合并为部署态（调用前必须先 model.eval()）。"""
+        if self.training:
+            raise RuntimeError("Call model.eval() before model.reparameterize().")
         for m in self.modules():
             if m is not self and hasattr(m, "reparameterize"):
                 m.reparameterize()

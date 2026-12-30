@@ -79,6 +79,7 @@ def main():
         y_onnx = sess.run(None, {"input": dummy.numpy()})[0]
         onnx_diff = float(np.max(np.abs(y_after - y_onnx)))
         print(f"[ONNX check]    max diff = {onnx_diff:.2e} -> saved to {out_path}")
+        assert onnx_diff < 1e-3, f"ONNX output mismatch too large: {onnx_diff}"
 
         if args.bench:
             inp = {"input": dummy.numpy()}

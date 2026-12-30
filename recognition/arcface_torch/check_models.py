@@ -15,18 +15,24 @@ def count_macs_and_params(model: nn.Module, input_shape=(1, 3, 112, 112)):
     total_macs = [0]
     hooks = []
 
-    def conv_hook(m: nn.Conv2d, inp, out):
+    def conv2d_hook(m: nn.Conv2d, inp, out):
         _, c_out, h_out, w_out = out.shape
         k_h, k_w = m.kernel_size
         macs = h_out * w_out * c_out * (m.in_channels // m.groups) * k_h * k_w
         total_macs[0] += macs
+
+    def conv1d_hook(m: nn.Conv1d, inp, out):
+        _, c_out, l_out = out.shape
+        total_macs[0] += l_out * c_out * (m.in_channels // m.groups) * m.kernel_size[0]
 
     def linear_hook(m: nn.Linear, inp, out):
         total_macs[0] += m.in_features * m.out_features
 
     for m in model.modules():
         if isinstance(m, nn.Conv2d):
-            hooks.append(m.register_forward_hook(conv_hook))
+            hooks.append(m.register_forward_hook(conv2d_hook))
+        elif isinstance(m, nn.Conv1d):
+            hooks.append(m.register_forward_hook(conv1d_hook))
         elif isinstance(m, nn.Linear):
             hooks.append(m.register_forward_hook(linear_hook))
 
@@ -54,15 +60,17 @@ def main():
     for name in AVAILABLE_MODELS:
         model = get_model(name, num_features=512, fp16=False)
 
-        # 1. 训练态跑 3 步（填充 BN 统计量 + 验证前向反向无报错）
+        # 1. 训练态跑 3 步（更新 BN 统计量 + 随机化 BN weight/bias + 验证前向反向无报错）
         model.train()
+        opt = torch.optim.SGD(model.parameters(), lr=0.05)
         for _ in range(3):
             x = torch.randn(4, 3, 112, 112)
             y = torch.randint(0, 100, (4,))
+            opt.zero_grad()
             emb = model(x)
             loss = head(emb, y)
             loss.backward()
-            model.zero_grad()
+            opt.step()
 
         # 2. 验证 eval 态重参数化等价性
         model.eval()

@@ -32,12 +32,13 @@ class ArcFaceHead(nn.Module):
         w = F.normalize(self.weight.float(), dim=1)
 
         cosine = F.linear(emb, w).clamp(-1.0 + 1e-7, 1.0 - 1e-7)
-        sine = torch.sqrt((1.0 - cosine.square()).clamp_min(1e-7))
-        phi = cosine * self.cos_m - sine * self.sin_m
-        phi = torch.where(cosine > self.th, phi, cosine - self.mm)
+        idx = torch.arange(labels.size(0), device=labels.device)
+        target_cos = cosine[idx, labels]
+        target_sin = torch.sqrt((1.0 - target_cos.square()).clamp_min(1e-7))
+        target_phi = target_cos * self.cos_m - target_sin * self.sin_m
+        target_phi = torch.where(target_cos > self.th, target_phi, target_cos - self.mm)
 
         logits = cosine.clone()
-        idx = torch.arange(labels.size(0), device=labels.device)
-        logits[idx, labels] = phi[idx, labels]
+        logits[idx, labels] = target_phi
         logits = logits * self.s
         return F.cross_entropy(logits, labels)

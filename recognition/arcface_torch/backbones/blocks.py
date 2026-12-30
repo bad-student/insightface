@@ -246,6 +246,7 @@ class ConvNeXtBlock(nn.Module):
         kernel_size: int = 7,
         use_ln: bool = False,
         act: str = "relu",
+        layer_scale_init: float = 0.1,
     ):
         super().__init__()
         self.dw = nn.Conv2d(
@@ -256,7 +257,7 @@ class ConvNeXtBlock(nn.Module):
         self.pw1 = nn.Conv2d(channels, mid_c, kernel_size=1, bias=True)
         self.act = make_act(act, mid_c)
         self.pw2 = nn.Conv2d(mid_c, channels, kernel_size=1, bias=True)
-        self.gamma = nn.Parameter(1e-6 * torch.ones(1, channels, 1, 1))
+        self.gamma = nn.Parameter(layer_scale_init * torch.ones(1, channels, 1, 1))
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
         out = self.dw(x)
@@ -418,6 +419,7 @@ class GhostModule(nn.Module):
         self.out_c = out_c
         init_c = math.ceil(out_c / ratio)
         cheap_c = init_c * (ratio - 1)
+        self._need_slice = (init_c + cheap_c) > out_c
         self.primary = (
             ConvBNAct(in_c, init_c, kernel_size=1, stride=1, padding=0, act=act)
             if act is not None else LinearConvBN(in_c, init_c, kernel_size=1, stride=1, padding=0)
@@ -431,7 +433,7 @@ class GhostModule(nn.Module):
         x1 = self.primary(x)
         x2 = self.cheap(x1)
         out = torch.cat([x1, x2], dim=1)
-        return out[:, : self.out_c, :, :]
+        return out[:, : self.out_c, :, :] if self._need_slice else out
 
 
 class GhostBottleneck(nn.Module):
