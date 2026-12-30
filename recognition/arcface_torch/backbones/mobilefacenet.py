@@ -1,147 +1,226 @@
-'''
-Adapted from https://github.com/cavalleria/cavaface.pytorch/blob/master/backbone/mobilefacenet.py
-Original author cavalleria
-'''
+"""可插拔 MobileFaceNet 骨架（固定 Stem 与 Head，只替换中间 3 个 Stage 的卷积块）。
 
-import torch.nn as nn
-from torch.nn import Linear, Conv2d, BatchNorm1d, BatchNorm2d, PReLU, Sequential, Module
+基准 (b1_mbf): 论文标准 MobileFaceNet (scale=1, 112x112 输入, ~221 MFLOPs, ~1.0M 参数)。
+所有消融变体 (b1 ~ b8) 均已将推理态计算量对齐至 ~220 MFLOPs (±5%)。
+"""
+
+from typing import Optional
+
 import torch
+import torch.nn as nn
+
+from .blocks import (
+    ConvBNAct,
+    ConvNeXtBlock,
+    DSConvBlock,
+    FusedMBConvBlock,
+    GhostBottleneck,
+    LayerNorm2d,
+    LinearConvBN,
+    MBConvBlock,
+    MobileOneBlock,
+    RepVGGBlock,
+)
 
 
-class Flatten(Module):
-    def forward(self, x):
-        return x.view(x.size(0), -1)
+class GDCHead(nn.Module):
+    """Global Depthwise Convolution 输出头（保留对齐人脸的空间位置权重）。"""
+
+    def __init__(self, in_c: int, embedding_size: int):
+        super().__init__()
+        self.dw = LinearConvBN(in_c, in_c, kernel_size=7, stride=1, padding=0, groups=in_c)
+        self.fc = nn.Linear(in_c, embedding_size, bias=False)
+        self.bn = nn.BatchNorm1d(embedding_size)
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = self.dw(x).flatten(1)
+        return self.bn(self.fc(x))
 
 
-class ConvBlock(Module):
-    def __init__(self, in_c, out_c, kernel=(1, 1), stride=(1, 1), padding=(0, 0), groups=1):
-        super(ConvBlock, self).__init__()
-        self.layers = nn.Sequential(
-            Conv2d(in_c, out_c, kernel, groups=groups, stride=stride, padding=padding, bias=False),
-            BatchNorm2d(num_features=out_c),
-            PReLU(num_parameters=out_c)
-        )
+class GAPHead(nn.Module):
+    """B8 对照用 Global Average Pooling 输出头。"""
 
-    def forward(self, x):
-        return self.layers(x)
+    def __init__(self, in_c: int, embedding_size: int):
+        super().__init__()
+        self.fc = nn.Linear(in_c, embedding_size, bias=False)
+        self.bn = nn.BatchNorm1d(embedding_size)
 
-
-class LinearBlock(Module):
-    def __init__(self, in_c, out_c, kernel=(1, 1), stride=(1, 1), padding=(0, 0), groups=1):
-        super(LinearBlock, self).__init__()
-        self.layers = nn.Sequential(
-            Conv2d(in_c, out_c, kernel, stride, padding, groups=groups, bias=False),
-            BatchNorm2d(num_features=out_c)
-        )
-
-    def forward(self, x):
-        return self.layers(x)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        x = x.mean(dim=(2, 3))
+        return self.bn(self.fc(x))
 
 
-class DepthWise(Module):
-    def __init__(self, in_c, out_c, residual=False, kernel=(3, 3), stride=(2, 2), padding=(1, 1), groups=1):
-        super(DepthWise, self).__init__()
-        self.residual = residual
-        self.layers = nn.Sequential(
-            ConvBlock(in_c, out_c=groups, kernel=(1, 1), padding=(0, 0), stride=(1, 1)),
-            ConvBlock(groups, groups, groups=groups, kernel=kernel, padding=padding, stride=stride),
-            LinearBlock(groups, out_c, kernel=(1, 1), padding=(0, 0), stride=(1, 1))
-        )
-
-    def forward(self, x):
-        short_cut = None
-        if self.residual:
-            short_cut = x
-        x = self.layers(x)
-        if self.residual:
-            output = short_cut + x
-        else:
-            output = x
-        return output
-
-
-class Residual(Module):
-    def __init__(self, c, num_block, groups, kernel=(3, 3), stride=(1, 1), padding=(1, 1)):
-        super(Residual, self).__init__()
-        modules = []
-        for _ in range(num_block):
-            modules.append(DepthWise(c, c, True, kernel, stride, padding, groups))
-        self.layers = Sequential(*modules)
-
-    def forward(self, x):
-        return self.layers(x)
-
-
-class GDC(Module):
-    def __init__(self, embedding_size):
-        super(GDC, self).__init__()
-        self.layers = nn.Sequential(
-            LinearBlock(512, 512, groups=512, kernel=(7, 7), stride=(1, 1), padding=(0, 0)),
-            Flatten(),
-            Linear(512, embedding_size, bias=False),
-            BatchNorm1d(embedding_size))
-
-    def forward(self, x):
-        return self.layers(x)
-
-
-class MobileFaceNet(Module):
-    def __init__(self, fp16=False, num_features=512, blocks=(1, 4, 6, 2), scale=2):
-        super(MobileFaceNet, self).__init__()
-        self.scale = scale
+class MobileFaceNetAblation(nn.Module):
+    def __init__(
+        self,
+        variant: str = "b1_mbf",
+        num_features: int = 512,
+        fp16: bool = False,
+    ):
+        super().__init__()
+        self.variant = variant
         self.fp16 = fp16
-        self.layers = nn.ModuleList()
-        self.layers.append(
-            ConvBlock(3, 64 * self.scale, kernel=(3, 3), stride=(2, 2), padding=(1, 1))
+
+        act = "prelu" if variant in ("b1_mbf", "b2_fused", "b3_dsconv", "b7_se", "b7_eca", "b7_ca", "b8_gap") else "relu"
+
+        # 1. 统一 Stem：112x112 -> 56x56, c=64 (~7.23 MFLOPs)
+        self.stem = nn.Sequential(
+            ConvBNAct(3, 64, kernel_size=3, stride=2, padding=1, act=act),
+            ConvBNAct(64, 64, kernel_size=3, stride=1, padding=1, groups=64, act=act),
         )
-        if blocks[0] == 1:
-            self.layers.append(
-                ConvBlock(64 * self.scale, 64 * self.scale, kernel=(3, 3), stride=(1, 1), padding=(1, 1), groups=64)
-            )
+
+        # 2. 中间 3 个 Stage（核心替换区，输出 7x7）
+        self.stages, last_c = self._build_stages(variant, act)
+
+        # 3. 输出头（仅 b8_gap 改用 GAP，其余全部使用 GDConv）
+        self.conv_sep = ConvBNAct(last_c, 512, kernel_size=1, stride=1, padding=0, act=act)
+        self.head = GAPHead(512, num_features) if variant == "b8_gap" else GDCHead(512, num_features)
+
+        self._init_weights()
+
+    def _build_stages(self, variant: str, act: str):
+        layers = []
+
+        if variant in ("b1_mbf", "b1_mbf_relu", "b7_se", "b7_eca", "b7_ca", "b8_gap"):
+            attn: Optional[str] = None
+            if variant.startswith("b7_"):
+                attn = variant.split("_")[1]
+            # 标准 MobileFaceNet: ~221 MFLOPs
+            cfg = [
+                # (in_c, out_c, mid_c, stride, num_blocks)
+                (64, 64, 128, 2, 1),
+                (64, 64, 128, 1, 4),
+                (64, 128, 256, 2, 1),
+                (128, 128, 256, 1, 6),
+                (128, 128, 512, 2, 1),
+                (128, 128, 256, 1, 2),
+            ]
+            for in_c, out_c, mid_c, s, n in cfg:
+                for _ in range(n):
+                    layers.append(MBConvBlock(in_c, out_c, mid_c, stride=s, act=act, attn=attn))
+            last_c = 128
+
+        elif variant == "b2_fused":
+            # Stage 1 (56->28 高分辨率浅层) 替换为 Fused-MBConv，深层保留 MBConv: ~229 MFLOPs
+            layers.append(FusedMBConvBlock(64, 64, mid_c=96, stride=2, act=act))
+            layers.append(FusedMBConvBlock(64, 64, mid_c=96, stride=1, act=act))
+            cfg = [
+                (64, 128, 256, 2, 1),
+                (128, 128, 256, 1, 6),
+                (128, 128, 512, 2, 1),
+                (128, 128, 256, 1, 2),
+            ]
+            for in_c, out_c, mid_c, s, n in cfg:
+                for _ in range(n):
+                    layers.append(MBConvBlock(in_c, out_c, mid_c, stride=s, act=act))
+            last_c = 128
+
+        elif variant == "b3_dsconv":
+            # 纯 DSConv（无升维、无残差），拉宽通道对齐 FLOPs: ~224 MFLOPs
+            c1, c2, c3 = 148, 296, 296
+            layers.append(DSConvBlock(64, c1, stride=2, act=act))
+            for _ in range(4):
+                layers.append(DSConvBlock(c1, c1, stride=1, act=act))
+            layers.append(DSConvBlock(c1, c2, stride=2, act=act))
+            for _ in range(6):
+                layers.append(DSConvBlock(c2, c2, stride=1, act=act))
+            layers.append(DSConvBlock(c2, c3, stride=2, act=act))
+            for _ in range(2):
+                layers.append(DSConvBlock(c3, c3, stride=1, act=act))
+            last_c = c3
+
+        elif variant in ("b4_convnext", "b4_convnext_ln"):
+            # ConvNeXt 7x7 DW 块（2x2 stride=2 下采样）: ~219 MFLOPs
+            use_ln = (variant == "b4_convnext_ln")
+            block_act = "gelu" if use_ln else "relu"
+
+            def _down(c_in: int, c_out: int) -> nn.Sequential:
+                norm = LayerNorm2d(c_in) if use_ln else nn.BatchNorm2d(c_in)
+                return nn.Sequential(norm, nn.Conv2d(c_in, c_out, kernel_size=2, stride=2, bias=use_ln))
+
+            layers.append(_down(64, 64))
+            for _ in range(5):
+                layers.append(ConvNeXtBlock(64, mid_c=128, kernel_size=7, use_ln=use_ln, act=block_act))
+            layers.append(_down(64, 128))
+            for _ in range(7):
+                layers.append(ConvNeXtBlock(128, mid_c=256, kernel_size=7, use_ln=use_ln, act=block_act))
+            layers.append(_down(128, 128))
+            for _ in range(3):
+                layers.append(ConvNeXtBlock(128, mid_c=256, kernel_size=7, use_ln=use_ln, act=block_act))
+            last_c = 128
+
+        elif variant == "b5a_repvgg":
+            # RepVGG 块，合并后推理态对齐至 ~220 MFLOPs
+            layers.append(RepVGGBlock(64, 64, stride=2, act="relu"))
+            for _ in range(2):
+                layers.append(RepVGGBlock(64, 64, stride=1, act="relu"))
+            layers.append(RepVGGBlock(64, 128, stride=2, act="relu"))
+            for _ in range(3):
+                layers.append(RepVGGBlock(128, 128, stride=1, act="relu"))
+            layers.append(RepVGGBlock(128, 128, stride=2, act="relu"))
+            for _ in range(2):
+                layers.append(RepVGGBlock(128, 128, stride=1, act="relu"))
+            last_c = 128
+
+        elif variant == "b5b_mobileone":
+            # MobileOne 块，与 b3_dsconv 通道深度完全一致（合并后与 b3 推理图完全相同: ~224 MFLOPs）
+            c1, c2, c3 = 148, 296, 296
+            layers.append(MobileOneBlock(64, c1, stride=2, num_branches=2, act="relu"))
+            for _ in range(4):
+                layers.append(MobileOneBlock(c1, c1, stride=1, num_branches=2, act="relu"))
+            layers.append(MobileOneBlock(c1, c2, stride=2, num_branches=2, act="relu"))
+            for _ in range(6):
+                layers.append(MobileOneBlock(c2, c2, stride=1, num_branches=2, act="relu"))
+            layers.append(MobileOneBlock(c2, c3, stride=2, num_branches=2, act="relu"))
+            for _ in range(2):
+                layers.append(MobileOneBlock(c3, c3, stride=1, num_branches=2, act="relu"))
+            last_c = c3
+
+        elif variant == "b6_ghost":
+            # GhostBottleneck（因 Ghost 省一半 1x1 计算量，扩张宽度翻倍以对齐 ~219 MFLOPs）
+            cfg = [
+                (64, 64, 256, 2, 1),
+                (64, 64, 224, 1, 4),
+                (64, 128, 512, 2, 1),
+                (128, 128, 480, 1, 6),
+                (128, 128, 1024, 2, 1),
+                (128, 128, 512, 1, 2),
+            ]
+            for in_c, out_c, mid_c, s, n in cfg:
+                for _ in range(n):
+                    layers.append(GhostBottleneck(in_c, out_c, mid_c, stride=s, act="relu"))
+            last_c = 128
+
         else:
-            self.layers.append(
-                Residual(64 * self.scale, num_block=blocks[0], groups=128, kernel=(3, 3), stride=(1, 1), padding=(1, 1)),
-            )
-        
-        self.layers.extend(
-        [
-            DepthWise(64 * self.scale, 64 * self.scale, kernel=(3, 3), stride=(2, 2), padding=(1, 1), groups=128),
-            Residual(64 * self.scale, num_block=blocks[1], groups=128, kernel=(3, 3), stride=(1, 1), padding=(1, 1)),
-            DepthWise(64 * self.scale, 128 * self.scale, kernel=(3, 3), stride=(2, 2), padding=(1, 1), groups=256),
-            Residual(128 * self.scale, num_block=blocks[2], groups=256, kernel=(3, 3), stride=(1, 1), padding=(1, 1)),
-            DepthWise(128 * self.scale, 128 * self.scale, kernel=(3, 3), stride=(2, 2), padding=(1, 1), groups=512),
-            Residual(128 * self.scale, num_block=blocks[3], groups=256, kernel=(3, 3), stride=(1, 1), padding=(1, 1)),
-        ])
+            raise ValueError(f"Unknown MobileFaceNet ablation variant: {variant}")
 
-        self.conv_sep = ConvBlock(128 * self.scale, 512, kernel=(1, 1), stride=(1, 1), padding=(0, 0))
-        self.features = GDC(num_features)
-        self._initialize_weights()
+        return nn.Sequential(*layers), last_c
 
-    def _initialize_weights(self):
+    def _init_weights(self) -> None:
         for m in self.modules():
             if isinstance(m, nn.Conv2d):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
-                    m.bias.data.zero_()
-            elif isinstance(m, nn.BatchNorm2d):
-                m.weight.data.fill_(1)
-                m.bias.data.zero_()
+                    nn.init.zeros_(m.bias)
+            elif isinstance(m, (nn.BatchNorm2d, nn.BatchNorm1d)):
+                nn.init.ones_(m.weight)
+                nn.init.zeros_(m.bias)
             elif isinstance(m, nn.Linear):
-                nn.init.kaiming_normal_(m.weight, mode='fan_out', nonlinearity='relu')
+                nn.init.kaiming_normal_(m.weight, mode="fan_out", nonlinearity="relu")
                 if m.bias is not None:
-                    m.bias.data.zero_()
+                    nn.init.zeros_(m.bias)
 
-    def forward(self, x):
-        with torch.cuda.amp.autocast(self.fp16):
-            for func in self.layers:
-                x = func(x)
-        x = self.conv_sep(x.float() if self.fp16 else x)
-        x = self.features(x)
-        return x
+    @torch.no_grad()
+    def reparameterize(self) -> None:
+        """将所有支持重参数化的子模块合并为部署态（调用前请先 model.eval()）。"""
+        for m in self.modules():
+            if m is not self and hasattr(m, "reparameterize"):
+                m.reparameterize()
 
-
-def get_mbf(fp16, num_features, blocks=(1, 4, 6, 2), scale=2):
-    return MobileFaceNet(fp16, num_features, blocks, scale=scale)
-
-def get_mbf_large(fp16, num_features, blocks=(2, 8, 12, 4), scale=4):
-    return MobileFaceNet(fp16, num_features, blocks, scale=scale)
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        with torch.amp.autocast("cuda", enabled=self.fp16 and x.is_cuda):
+            x = self.stem(x)
+            x = self.stages(x)
+        with torch.amp.autocast("cuda", enabled=False):
+            x = self.conv_sep(x.float())
+            return self.head(x)

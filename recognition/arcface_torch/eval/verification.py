@@ -1,409 +1,202 @@
-"""Helper for evaluation on the Labeled Faces in the Wild dataset 
+"""零 MXNet 依赖的人脸验证评测模块（支持 PyTorch 权重与 ONNX / INT8 模型）。
+
+用法示例：
+  # 评测 PyTorch 权重
+  python eval/verification.py --data /data/faces_webface_112x112 --network b1_mbf --weights work_dirs/b1_mbf/best.pt
+  # 评测导出的 FP32 / INT8 ONNX 模型
+  python eval/verification.py --data /data/faces_webface_112x112 --onnx work_dirs/b1_mbf/model.onnx
 """
 
-# MIT License
-#
-# Copyright (c) 2016 David Sandberg
-#
-# Permission is hereby granted, free of charge, to any person obtaining a copy
-# of this software and associated documentation files (the "Software"), to deal
-# in the Software without restriction, including without limitation the rights
-# to use, copy, modify, merge, publish, distribute, sublicense, and/or sell
-# copies of the Software, and to permit persons to whom the Software is
-# furnished to do so, subject to the following conditions:
-#
-# The above copyright notice and this permission notice shall be included in all
-# copies or substantial portions of the Software.
-#
-# THE SOFTWARE IS PROVIDED "AS IS", WITHOUT WARRANTY OF ANY KIND, EXPRESS OR
-# IMPLIED, INCLUDING BUT NOT LIMITED TO THE WARRANTIES OF MERCHANTABILITY,
-# FITNESS FOR A PARTICULAR PURPOSE AND NONINFRINGEMENT. IN NO EVENT SHALL THE
-# AUTHORS OR COPYRIGHT HOLDERS BE LIABLE FOR ANY CLAIM, DAMAGES OR OTHER
-# LIABILITY, WHETHER IN AN ACTION OF CONTRACT, TORT OR OTHERWISE, ARISING FROM,
-# OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
-# SOFTWARE.
-
-
-import datetime
+import argparse
+import io
 import os
 import pickle
+import sys
+import time
+from typing import Callable, Dict, List, Tuple
 
-import mxnet as mx
+from PIL import Image
 import numpy as np
-import sklearn
-import torch
-from mxnet import ndarray as nd
-from scipy import interpolate
-from sklearn.decomposition import PCA
 from sklearn.model_selection import KFold
+import torch
 
 
-class LFold:
-    def __init__(self, n_splits=2, shuffle=False):
-        self.n_splits = n_splits
-        if self.n_splits > 1:
-            self.k_fold = KFold(n_splits=n_splits, shuffle=shuffle)
+def load_bin(path: str, image_size: Tuple[int, int] = (112, 112)) -> Tuple[List[np.ndarray], np.ndarray]:
+    """加载 InsightFace .bin 验证集，返回 ([orig_imgs, flip_imgs], issame_array)。"""
+    try:
+        with open(path, "rb") as f:
+            bins, issame_list = pickle.load(f)
+    except UnicodeDecodeError:
+        with open(path, "rb") as f:
+            bins, issame_list = pickle.load(f, encoding="bytes")
 
-    def split(self, indices):
-        if self.n_splits > 1:
-            return self.k_fold.split(indices)
-        else:
-            return [(indices, indices)]
+    n = len(issame_list) * 2
+    orig = np.empty((n, 3, image_size[0], image_size[1]), dtype=np.float32)
+    flip = np.empty((n, 3, image_size[0], image_size[1]), dtype=np.float32)
 
+    for i in range(n):
+        img = Image.open(io.BytesIO(bins[i])).convert("RGB")
+        if img.size != (image_size[1], image_size[0]):
+            img = img.resize((image_size[1], image_size[0]), Image.BILINEAR)
+        arr = np.asarray(img, dtype=np.float32)  # [H, W, 3]
+        arr = (arr / 255.0 - 0.5) / 0.5
+        arr = arr.transpose(2, 0, 1)  # [3, H, W]
+        orig[i] = arr
+        flip[i] = arr[:, :, ::-1]
 
-def calculate_roc(thresholds,
-                  embeddings1,
-                  embeddings2,
-                  actual_issame,
-                  nrof_folds=10,
-                  pca=0):
-    assert (embeddings1.shape[0] == embeddings2.shape[0])
-    assert (embeddings1.shape[1] == embeddings2.shape[1])
-    nrof_pairs = min(len(actual_issame), embeddings1.shape[0])
-    nrof_thresholds = len(thresholds)
-    k_fold = LFold(n_splits=nrof_folds, shuffle=False)
-
-    tprs = np.zeros((nrof_folds, nrof_thresholds))
-    fprs = np.zeros((nrof_folds, nrof_thresholds))
-    accuracy = np.zeros((nrof_folds))
-    indices = np.arange(nrof_pairs)
-
-    if pca == 0:
-        diff = np.subtract(embeddings1, embeddings2)
-        dist = np.sum(np.square(diff), 1)
-
-    for fold_idx, (train_set, test_set) in enumerate(k_fold.split(indices)):
-        if pca > 0:
-            print('doing pca on', fold_idx)
-            embed1_train = embeddings1[train_set]
-            embed2_train = embeddings2[train_set]
-            _embed_train = np.concatenate((embed1_train, embed2_train), axis=0)
-            pca_model = PCA(n_components=pca)
-            pca_model.fit(_embed_train)
-            embed1 = pca_model.transform(embeddings1)
-            embed2 = pca_model.transform(embeddings2)
-            embed1 = sklearn.preprocessing.normalize(embed1)
-            embed2 = sklearn.preprocessing.normalize(embed2)
-            diff = np.subtract(embed1, embed2)
-            dist = np.sum(np.square(diff), 1)
-
-        # Find the best threshold for the fold
-        acc_train = np.zeros((nrof_thresholds))
-        for threshold_idx, threshold in enumerate(thresholds):
-            _, _, acc_train[threshold_idx] = calculate_accuracy(
-                threshold, dist[train_set], actual_issame[train_set])
-        best_threshold_index = np.argmax(acc_train)
-        for threshold_idx, threshold in enumerate(thresholds):
-            tprs[fold_idx, threshold_idx], fprs[fold_idx, threshold_idx], _ = calculate_accuracy(
-                threshold, dist[test_set],
-                actual_issame[test_set])
-        _, _, accuracy[fold_idx] = calculate_accuracy(
-            thresholds[best_threshold_index], dist[test_set],
-            actual_issame[test_set])
-
-    tpr = np.mean(tprs, 0)
-    fpr = np.mean(fprs, 0)
-    return tpr, fpr, accuracy
+    return [orig, flip], np.asarray(issame_list, dtype=bool)
 
 
-def calculate_accuracy(threshold, dist, actual_issame):
+def _calculate_accuracy(threshold: float, dist: np.ndarray, actual_issame: np.ndarray) -> float:
     predict_issame = np.less(dist, threshold)
     tp = np.sum(np.logical_and(predict_issame, actual_issame))
-    fp = np.sum(np.logical_and(predict_issame, np.logical_not(actual_issame)))
-    tn = np.sum(
-        np.logical_and(np.logical_not(predict_issame),
-                       np.logical_not(actual_issame)))
-    fn = np.sum(np.logical_and(np.logical_not(predict_issame), actual_issame))
-
-    tpr = 0 if (tp + fn == 0) else float(tp) / float(tp + fn)
-    fpr = 0 if (fp + tn == 0) else float(fp) / float(fp + tn)
-    acc = float(tp + tn) / dist.size
-    return tpr, fpr, acc
+    tn = np.sum(np.logical_and(np.logical_not(predict_issame), np.logical_not(actual_issame)))
+    return float(tp + tn) / dist.size
 
 
-def calculate_val(thresholds,
-                  embeddings1,
-                  embeddings2,
-                  actual_issame,
-                  far_target,
-                  nrof_folds=10):
-    assert (embeddings1.shape[0] == embeddings2.shape[0])
-    assert (embeddings1.shape[1] == embeddings2.shape[1])
-    nrof_pairs = min(len(actual_issame), embeddings1.shape[0])
-    nrof_thresholds = len(thresholds)
-    k_fold = LFold(n_splits=nrof_folds, shuffle=False)
+def evaluate_embeddings(embeddings: np.ndarray, actual_issame: np.ndarray, nrof_folds: int = 10) -> Tuple[float, float]:
+    """10 折交叉验证计算人脸验证准确率 (mean, std)。"""
+    thresholds = np.arange(0.0, 4.0, 0.01)
+    emb1 = embeddings[0::2]
+    emb2 = embeddings[1::2]
+    dist = np.sum(np.square(emb1 - emb2), axis=1)
 
-    val = np.zeros(nrof_folds)
-    far = np.zeros(nrof_folds)
-
-    diff = np.subtract(embeddings1, embeddings2)
-    dist = np.sum(np.square(diff), 1)
-    indices = np.arange(nrof_pairs)
+    k_fold = KFold(n_splits=nrof_folds, shuffle=False)
+    indices = np.arange(len(actual_issame))
+    accs = np.zeros(nrof_folds, dtype=np.float64)
 
     for fold_idx, (train_set, test_set) in enumerate(k_fold.split(indices)):
+        best_th, best_acc = 0.0, -1.0
+        for th in thresholds:
+            acc = _calculate_accuracy(th, dist[train_set], actual_issame[train_set])
+            if acc > best_acc:
+                best_acc = acc
+                best_th = th
+        accs[fold_idx] = _calculate_accuracy(best_th, dist[test_set], actual_issame[test_set])
 
-        # Find the threshold that gives FAR = far_target
-        far_train = np.zeros(nrof_thresholds)
-        for threshold_idx, threshold in enumerate(thresholds):
-            _, far_train[threshold_idx] = calculate_val_far(
-                threshold, dist[train_set], actual_issame[train_set])
-        if np.max(far_train) >= far_target:
-            f = interpolate.interp1d(far_train, thresholds, kind='slinear')
-            threshold = f(far_target)
-        else:
-            threshold = 0.0
-
-        val[fold_idx], far[fold_idx] = calculate_val_far(
-            threshold, dist[test_set], actual_issame[test_set])
-
-    val_mean = np.mean(val)
-    far_mean = np.mean(far)
-    val_std = np.std(val)
-    return val_mean, val_std, far_mean
+    return float(np.mean(accs)), float(np.std(accs))
 
 
-def calculate_val_far(threshold, dist, actual_issame):
-    predict_issame = np.less(dist, threshold)
-    true_accept = np.sum(np.logical_and(predict_issame, actual_issame))
-    false_accept = np.sum(
-        np.logical_and(predict_issame, np.logical_not(actual_issame)))
-    n_same = np.sum(actual_issame)
-    n_diff = np.sum(np.logical_not(actual_issame))
-    # print(true_accept, false_accept)
-    # print(n_same, n_diff)
-    val = float(true_accept) / float(n_same)
-    far = float(false_accept) / float(n_diff)
-    return val, far
+def _l2_normalize(x: np.ndarray, eps: float = 1e-12) -> np.ndarray:
+    norm = np.linalg.norm(x, axis=1, keepdims=True)
+    return x / np.maximum(norm, eps)
 
 
-def evaluate(embeddings, actual_issame, nrof_folds=10, pca=0):
-    # Calculate evaluation metrics
-    thresholds = np.arange(0, 4, 0.01)
-    embeddings1 = embeddings[0::2]
-    embeddings2 = embeddings[1::2]
-    tpr, fpr, accuracy = calculate_roc(thresholds,
-                                       embeddings1,
-                                       embeddings2,
-                                       np.asarray(actual_issame),
-                                       nrof_folds=nrof_folds,
-                                       pca=pca)
-    thresholds = np.arange(0, 4, 0.001)
-    val, val_std, far = calculate_val(thresholds,
-                                      embeddings1,
-                                      embeddings2,
-                                      np.asarray(actual_issame),
-                                      1e-3,
-                                      nrof_folds=nrof_folds)
-    return tpr, fpr, accuracy, val, val_std, far
+def evaluate_dataset(
+    data_list: List[np.ndarray],
+    issame: np.ndarray,
+    infer_fn: Callable[[np.ndarray], np.ndarray],
+    batch_size: int = 128,
+) -> Tuple[float, float, float]:
+    """用统一推理回调评测单个验证集，返回 (acc_flip, std, infer_seconds)。"""
+    emb_list = []
+    t0 = time.perf_counter()
+    for imgs in data_list:
+        n = imgs.shape[0]
+        chunks = []
+        for start in range(0, n, batch_size):
+            batch = imgs[start : start + batch_size]
+            chunks.append(infer_fn(batch))
+        emb_list.append(np.concatenate(chunks, axis=0))
+    elapsed = time.perf_counter() - t0
 
-@torch.no_grad()
-def load_bin(path, image_size):
-    try:
-        with open(path, 'rb') as f:
-            bins, issame_list = pickle.load(f)  # py2
-    except UnicodeDecodeError as e:
-        with open(path, 'rb') as f:
-            bins, issame_list = pickle.load(f, encoding='bytes')  # py3
-    data_list = []
-    for flip in [0, 1]:
-        data = torch.empty((len(issame_list) * 2, 3, image_size[0], image_size[1]))
-        data_list.append(data)
-    for idx in range(len(issame_list) * 2):
-        _bin = bins[idx]
-        img = mx.image.imdecode(_bin)
-        if img.shape[1] != image_size[0]:
-            img = mx.image.resize_short(img, image_size[0])
-        img = nd.transpose(img, axes=(2, 0, 1))
-        for flip in [0, 1]:
-            if flip == 1:
-                img = mx.ndarray.flip(data=img, axis=2)
-            data_list[flip][idx][:] = torch.from_numpy(img.asnumpy())
-        if idx % 1000 == 0:
-            print('loading bin', idx)
-    print(data_list[0].shape)
-    return data_list, issame_list
-
-@torch.no_grad()
-def test(data_set, backbone, batch_size, nfolds=10):
-    print('testing verification..')
-    data_list = data_set[0]
-    issame_list = data_set[1]
-    embeddings_list = []
-    time_consumed = 0.0
-    for i in range(len(data_list)):
-        data = data_list[i]
-        embeddings = None
-        ba = 0
-        while ba < data.shape[0]:
-            bb = min(ba + batch_size, data.shape[0])
-            count = bb - ba
-            _data = data[bb - batch_size: bb]
-            time0 = datetime.datetime.now()
-            img = ((_data / 255) - 0.5) / 0.5
-            net_out: torch.Tensor = backbone(img)
-            _embeddings = net_out.detach().cpu().numpy()
-            time_now = datetime.datetime.now()
-            diff = time_now - time0
-            time_consumed += diff.total_seconds()
-            if embeddings is None:
-                embeddings = np.zeros((data.shape[0], _embeddings.shape[1]))
-            embeddings[ba:bb, :] = _embeddings[(batch_size - count):, :]
-            ba = bb
-        embeddings_list.append(embeddings)
-
-    _xnorm = 0.0
-    _xnorm_cnt = 0
-    for embed in embeddings_list:
-        for i in range(embed.shape[0]):
-            _em = embed[i]
-            _norm = np.linalg.norm(_em)
-            _xnorm += _norm
-            _xnorm_cnt += 1
-    _xnorm /= _xnorm_cnt
-
-    embeddings = embeddings_list[0].copy()
-    embeddings = sklearn.preprocessing.normalize(embeddings)
-    acc1 = 0.0
-    std1 = 0.0
-    embeddings = embeddings_list[0] + embeddings_list[1]
-    embeddings = sklearn.preprocessing.normalize(embeddings)
-    print(embeddings.shape)
-    print('infer time', time_consumed)
-    _, _, accuracy, val, val_std, far = evaluate(embeddings, issame_list, nrof_folds=nfolds)
-    acc2, std2 = np.mean(accuracy), np.std(accuracy)
-    return acc1, std1, acc2, std2, _xnorm, embeddings_list
+    embeddings = _l2_normalize(emb_list[0] + emb_list[1])
+    acc, std = evaluate_embeddings(embeddings, issame)
+    return acc, std, elapsed
 
 
-def dumpR(data_set,
-          backbone,
-          batch_size,
-          name='',
-          data_extra=None,
-          label_shape=None):
-    print('dump verification embedding..')
-    data_list = data_set[0]
-    issame_list = data_set[1]
-    embeddings_list = []
-    time_consumed = 0.0
-    for i in range(len(data_list)):
-        data = data_list[i]
-        embeddings = None
-        ba = 0
-        while ba < data.shape[0]:
-            bb = min(ba + batch_size, data.shape[0])
-            count = bb - ba
+class Verifier:
+    """在内存中缓存多个 .bin 验证集，训练过程中反复调用无需重复解码。"""
 
-            _data = nd.slice_axis(data, axis=0, begin=bb - batch_size, end=bb)
-            time0 = datetime.datetime.now()
-            if data_extra is None:
-                db = mx.io.DataBatch(data=(_data,), label=(_label,))
+    def __init__(self, data_dir: str, targets: List[str]):
+        self.datasets: Dict[str, Tuple[List[np.ndarray], np.ndarray]] = {}
+        for name in targets:
+            path = os.path.join(data_dir, f"{name}.bin")
+            if os.path.exists(path):
+                self.datasets[name] = load_bin(path)
             else:
-                db = mx.io.DataBatch(data=(_data, _data_extra),
-                                     label=(_label,))
-            model.forward(db, is_train=False)
-            net_out = model.get_outputs()
-            _embeddings = net_out[0].asnumpy()
-            time_now = datetime.datetime.now()
-            diff = time_now - time0
-            time_consumed += diff.total_seconds()
-            if embeddings is None:
-                embeddings = np.zeros((data.shape[0], _embeddings.shape[1]))
-            embeddings[ba:bb, :] = _embeddings[(batch_size - count):, :]
-            ba = bb
-        embeddings_list.append(embeddings)
-    embeddings = embeddings_list[0] + embeddings_list[1]
-    embeddings = sklearn.preprocessing.normalize(embeddings)
-    actual_issame = np.asarray(issame_list)
-    outname = os.path.join('temp.bin')
-    with open(outname, 'wb') as f:
-        pickle.dump((embeddings, issame_list),
-                    f,
-                    protocol=pickle.HIGHEST_PROTOCOL)
+                print(f"[Warn] Validation bin not found, skipped: {path}")
+
+    @torch.no_grad()
+    def eval_torch(self, backbone: torch.nn.Module, device: torch.device, batch_size: int = 128) -> Dict[str, float]:
+        was_training = backbone.training
+        backbone.eval()
+
+        def _infer(batch_np: np.ndarray) -> np.ndarray:
+            x = torch.from_numpy(batch_np).to(device, non_blocking=True)
+            return backbone(x).float().cpu().numpy()
+
+        results: Dict[str, float] = {}
+        for name, (data_list, issame) in self.datasets.items():
+            acc, _, _ = evaluate_dataset(data_list, issame, _infer, batch_size=batch_size)
+            results[name] = acc
+
+        if was_training:
+            backbone.train()
+        return results
+
+    def eval_onnx(self, onnx_path: str, batch_size: int = 1) -> Dict[str, float]:
+        import onnxruntime as ort
+
+        sess = ort.InferenceSession(onnx_path, providers=["CPUExecutionProvider"])
+        inp_name = sess.get_inputs()[0].name
+        # 若 ONNX 为静态 batch=1，则按单张循环推理
+        static_bs = sess.get_inputs()[0].shape[0]
+        eff_bs = 1 if (isinstance(static_bs, int) and static_bs == 1) else batch_size
+
+        def _infer(batch_np: np.ndarray) -> np.ndarray:
+            if eff_bs == 1 and batch_np.shape[0] > 1:
+                outs = [sess.run(None, {inp_name: batch_np[i : i + 1]})[0] for i in range(batch_np.shape[0])]
+                return np.concatenate(outs, axis=0)
+            return sess.run(None, {inp_name: batch_np})[0]
+
+        results: Dict[str, float] = {}
+        for name, (data_list, issame) in self.datasets.items():
+            acc, _, _ = evaluate_dataset(data_list, issame, _infer, batch_size=eff_bs)
+            results[name] = acc
+        return results
 
 
-# if __name__ == '__main__':
-#
-#     parser = argparse.ArgumentParser(description='do verification')
-#     # general
-#     parser.add_argument('--data-dir', default='', help='')
-#     parser.add_argument('--model',
-#                         default='../model/softmax,50',
-#                         help='path to load model.')
-#     parser.add_argument('--target',
-#                         default='lfw,cfp_ff,cfp_fp,agedb_30',
-#                         help='test targets.')
-#     parser.add_argument('--gpu', default=0, type=int, help='gpu id')
-#     parser.add_argument('--batch-size', default=32, type=int, help='')
-#     parser.add_argument('--max', default='', type=str, help='')
-#     parser.add_argument('--mode', default=0, type=int, help='')
-#     parser.add_argument('--nfolds', default=10, type=int, help='')
-#     args = parser.parse_args()
-#     image_size = [112, 112]
-#     print('image_size', image_size)
-#     ctx = mx.gpu(args.gpu)
-#     nets = []
-#     vec = args.model.split(',')
-#     prefix = args.model.split(',')[0]
-#     epochs = []
-#     if len(vec) == 1:
-#         pdir = os.path.dirname(prefix)
-#         for fname in os.listdir(pdir):
-#             if not fname.endswith('.params'):
-#                 continue
-#             _file = os.path.join(pdir, fname)
-#             if _file.startswith(prefix):
-#                 epoch = int(fname.split('.')[0].split('-')[1])
-#                 epochs.append(epoch)
-#         epochs = sorted(epochs, reverse=True)
-#         if len(args.max) > 0:
-#             _max = [int(x) for x in args.max.split(',')]
-#             assert len(_max) == 2
-#             if len(epochs) > _max[1]:
-#                 epochs = epochs[_max[0]:_max[1]]
-#
-#     else:
-#         epochs = [int(x) for x in vec[1].split('|')]
-#     print('model number', len(epochs))
-#     time0 = datetime.datetime.now()
-#     for epoch in epochs:
-#         print('loading', prefix, epoch)
-#         sym, arg_params, aux_params = mx.model.load_checkpoint(prefix, epoch)
-#         # arg_params, aux_params = ch_dev(arg_params, aux_params, ctx)
-#         all_layers = sym.get_internals()
-#         sym = all_layers['fc1_output']
-#         model = mx.mod.Module(symbol=sym, context=ctx, label_names=None)
-#         # model.bind(data_shapes=[('data', (args.batch_size, 3, image_size[0], image_size[1]))], label_shapes=[('softmax_label', (args.batch_size,))])
-#         model.bind(data_shapes=[('data', (args.batch_size, 3, image_size[0],
-#                                           image_size[1]))])
-#         model.set_params(arg_params, aux_params)
-#         nets.append(model)
-#     time_now = datetime.datetime.now()
-#     diff = time_now - time0
-#     print('model loading time', diff.total_seconds())
-#
-#     ver_list = []
-#     ver_name_list = []
-#     for name in args.target.split(','):
-#         path = os.path.join(args.data_dir, name + ".bin")
-#         if os.path.exists(path):
-#             print('loading.. ', name)
-#             data_set = load_bin(path, image_size)
-#             ver_list.append(data_set)
-#             ver_name_list.append(name)
-#
-#     if args.mode == 0:
-#         for i in range(len(ver_list)):
-#             results = []
-#             for model in nets:
-#                 acc1, std1, acc2, std2, xnorm, embeddings_list = test(
-#                     ver_list[i], model, args.batch_size, args.nfolds)
-#                 print('[%s]XNorm: %f' % (ver_name_list[i], xnorm))
-#                 print('[%s]Accuracy: %1.5f+-%1.5f' % (ver_name_list[i], acc1, std1))
-#                 print('[%s]Accuracy-Flip: %1.5f+-%1.5f' % (ver_name_list[i], acc2, std2))
-#                 results.append(acc2)
-#             print('Max of [%s] is %1.5f' % (ver_name_list[i], np.max(results)))
-#     elif args.mode == 1:
-#         raise ValueError
-#     else:
-#         model = nets[0]
-#         dumpR(ver_list[0], model, args.batch_size, args.target)
+def main():
+    # 支持从项目根目录或 eval/ 目录直接运行
+    repo_root = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+    if repo_root not in sys.path:
+        sys.path.insert(0, repo_root)
+
+    parser = argparse.ArgumentParser(description="Verify PyTorch or ONNX face recognition model")
+    parser.add_argument("--data", type=str, required=True, help="Directory containing *.bin files")
+    parser.add_argument("--targets", nargs="+", default=["lfw", "cfp_fp", "agedb_30", "calfw", "cplfw"])
+    parser.add_argument("--network", type=str, default=None, help="Backbone name (for PyTorch mode)")
+    parser.add_argument("--weights", type=str, default=None, help="Path to .pt weights (for PyTorch mode)")
+    parser.add_argument("--reparam", action="store_true", help="Call reparameterize() before PyTorch eval")
+    parser.add_argument("--onnx", type=str, default=None, help="Path to .onnx model (for ONNX Runtime mode)")
+    parser.add_argument("--batch-size", type=int, default=128)
+    args = parser.parse_args()
+
+    verifier = Verifier(args.data, args.targets)
+    if args.onnx:
+        results = verifier.eval_onnx(args.onnx, batch_size=args.batch_size)
+    else:
+        if not args.network or not args.weights:
+            raise ValueError("Specify either --onnx OR both --network and --weights")
+        from backbones import get_model
+
+        device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
+        model = get_model(args.network, num_features=512, fp16=False)
+        state = torch.load(args.weights, map_location="cpu", weights_only=True)
+        model.load_state_dict(state, strict=True)
+        model.eval()
+        if args.reparam:
+            model.reparameterize()
+        model.to(device)
+        results = verifier.eval_torch(model, device, batch_size=args.batch_size)
+
+    for k, v in results.items():
+        print(f"  {k:10s}: {v * 100:.2f}%")
+    if "cfp_fp" in results and "agedb_30" in results:
+        avg_hard = 0.5 * (results["cfp_fp"] + results["agedb_30"])
+        print(f"  {'avg_hard':10s}: {avg_hard * 100:.2f}%  (mean of cfp_fp & agedb_30)")
+
+
+if __name__ == "__main__":
+    main()
