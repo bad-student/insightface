@@ -22,6 +22,23 @@ from .blocks import (
     RepVGGBlock,
 )
 
+# 激活函数与变体显式一一对应（PReLU 为 MobileFaceNet 默认，其余为端侧 NPU 对照）。
+ACT_BY_VARIANT = {
+    "b1_mbf": "prelu",
+    "b1_mbf_relu": "relu",
+    "b2_fused": "prelu",
+    "b3_dsconv": "prelu",
+    "b4_convnext": "relu",
+    "b4_convnext_ln": "relu",
+    "b5a_repvgg": "relu",
+    "b5b_mobileone": "prelu",
+    "b6_ghost": "relu",
+    "b7_se": "prelu",
+    "b7_eca": "prelu",
+    "b7_ca": "prelu",
+    "b8_gap": "prelu",
+}
+
 
 class GDCHead(nn.Module):
     """Global Depthwise Convolution 输出头（保留对齐人脸的空间位置权重）。"""
@@ -61,7 +78,9 @@ class MobileFaceNetAblation(nn.Module):
         self.variant = variant
         self.fp16 = fp16
 
-        act = "prelu" if variant in ("b1_mbf", "b2_fused", "b3_dsconv", "b5b_mobileone", "b7_se", "b7_eca", "b7_ca", "b8_gap") else "relu"
+        act = ACT_BY_VARIANT.get(variant)
+        if act is None:
+            raise ValueError(f"Unknown MobileFaceNet ablation variant: {variant}")
 
         # 1. 统一 Stem：112x112 -> 56x56, c=64 (~7.23 MFLOPs)
         self.stem = nn.Sequential(
@@ -151,15 +170,15 @@ class MobileFaceNetAblation(nn.Module):
 
         elif variant == "b5a_repvgg":
             # RepVGG 块，合并后推理态对齐至 ~220 MFLOPs
-            layers.append(RepVGGBlock(64, 64, stride=2, act="relu"))
+            layers.append(RepVGGBlock(64, 64, stride=2, act=act))
             for _ in range(2):
-                layers.append(RepVGGBlock(64, 64, stride=1, act="relu"))
-            layers.append(RepVGGBlock(64, 128, stride=2, act="relu"))
+                layers.append(RepVGGBlock(64, 64, stride=1, act=act))
+            layers.append(RepVGGBlock(64, 128, stride=2, act=act))
             for _ in range(3):
-                layers.append(RepVGGBlock(128, 128, stride=1, act="relu"))
-            layers.append(RepVGGBlock(128, 128, stride=2, act="relu"))
+                layers.append(RepVGGBlock(128, 128, stride=1, act=act))
+            layers.append(RepVGGBlock(128, 128, stride=2, act=act))
             for _ in range(2):
-                layers.append(RepVGGBlock(128, 128, stride=1, act="relu"))
+                layers.append(RepVGGBlock(128, 128, stride=1, act=act))
             last_c = 128
 
         elif variant == "b5b_mobileone":
@@ -188,7 +207,7 @@ class MobileFaceNetAblation(nn.Module):
             ]
             for in_c, out_c, mid_c, s, n in cfg:
                 for _ in range(n):
-                    layers.append(GhostBottleneck(in_c, out_c, mid_c, stride=s, act="relu"))
+                    layers.append(GhostBottleneck(in_c, out_c, mid_c, stride=s, act=act))
             last_c = 128
 
         else:

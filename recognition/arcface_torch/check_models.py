@@ -4,49 +4,9 @@
 """
 
 import torch
-import torch.nn as nn
 
-from backbones import AVAILABLE_MODELS, get_model
+from backbones import AVAILABLE_MODELS, count_params_and_macs, get_model
 from losses import ArcFaceHead
-
-
-def count_macs_and_params(model: nn.Module, input_shape=(1, 3, 112, 112)):
-    """零外部依赖计算 Conv2d + Linear MACs（与 thop 口径一致）。"""
-    total_macs = [0]
-    hooks = []
-
-    def conv2d_hook(m: nn.Conv2d, inp, out):
-        _, c_out, h_out, w_out = out.shape
-        k_h, k_w = m.kernel_size
-        macs = h_out * w_out * c_out * (m.in_channels // m.groups) * k_h * k_w
-        total_macs[0] += macs
-
-    def conv1d_hook(m: nn.Conv1d, inp, out):
-        _, c_out, l_out = out.shape
-        total_macs[0] += l_out * c_out * (m.in_channels // m.groups) * m.kernel_size[0]
-
-    def linear_hook(m: nn.Linear, inp, out):
-        total_macs[0] += m.in_features * m.out_features
-
-    for m in model.modules():
-        if isinstance(m, nn.Conv2d):
-            hooks.append(m.register_forward_hook(conv2d_hook))
-        elif isinstance(m, nn.Conv1d):
-            hooks.append(m.register_forward_hook(conv1d_hook))
-        elif isinstance(m, nn.Linear):
-            hooks.append(m.register_forward_hook(linear_hook))
-
-    was_training = model.training
-    model.eval()
-    with torch.no_grad():
-        model(torch.randn(*input_shape))
-    for h in hooks:
-        h.remove()
-    if was_training:
-        model.train()
-
-    params = sum(p.numel() for p in model.parameters())
-    return total_macs[0] / 1e6, params / 1e6
 
 
 def main():
@@ -84,11 +44,17 @@ def main():
         assert diff < 1e-4, f"{name} reparameterize diff too large: {diff}"
 
         # 3. 统计部署态参数量与 FLOPs
-        macs_m, params_m = count_macs_and_params(model)
+        stats = count_params_and_macs(model)
+        macs_m, params_m = stats["flops_m"], stats["params_m"]
         if base_macs is None:
             base_macs = macs_m
         delta_pct = (macs_m - base_macs) / base_macs * 100.0
-        print(f"{name:<16s} | {params_m:9.3f} | {macs_m:9.1f} | {delta_pct:+6.1f}% | {diff:12.2e} |  OK")
+        aligned = abs(delta_pct) <= 5.0
+        status = "OK" if aligned else "FAIL"
+        print(f"{name:<16s} | {params_m:9.3f} | {macs_m:9.1f} | {delta_pct:+6.1f}% | {diff:12.2e} | {status:>4s}")
+        assert aligned, (
+            f"{name} deploy-state MACs deviate {delta_pct:+.1f}% from b1_mbf, exceeds the ±5% alignment"
+        )
 
 
 if __name__ == "__main__":

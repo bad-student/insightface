@@ -171,6 +171,7 @@ def main():
     parser.add_argument("--reparam", action="store_true", help="Call reparameterize() before PyTorch eval")
     parser.add_argument("--onnx", type=str, default=None, help="Path to .onnx model (for ONNX Runtime mode)")
     parser.add_argument("--provider", type=str, default="CPUExecutionProvider", help="ONNX Runtime execution provider")
+    parser.add_argument("--embedding-size", type=int, default=512, help="Embedding size used at training time (PyTorch mode)")
     parser.add_argument("--batch-size", type=int, default=128)
     args = parser.parse_args()
 
@@ -183,7 +184,7 @@ def main():
         from backbones import get_model
 
         device = torch.device("cuda" if torch.cuda.is_available() else "cpu")
-        model = get_model(args.network, num_features=512, fp16=False)
+        model = get_model(args.network, num_features=args.embedding_size, fp16=False)
         state = torch.load(args.weights, map_location="cpu", weights_only=True)
         model.load_state_dict(state, strict=True)
         model.eval()

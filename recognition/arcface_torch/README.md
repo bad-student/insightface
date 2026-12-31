@@ -16,7 +16,6 @@ arcface_torch/
 ├── train.py              # 单卡训练主脚本（自动保存 best.pt 并汇总 work_dirs/results.csv）
 ├── export_onnx.py        # 自动 eval + reparameterize + 静态 [1,3,112,112] ONNX 导出与校验
 ├── check_models.py       # 冒烟测试：校验参数量、FLOPs 对齐、重参数化等价性 (<1e-5)
-├── run_ablation.sh       # 云端 3090 串行队列脚本（batch1 / batch2 / batch3 / all）
 └── requirements.txt
 ```
 
@@ -40,11 +39,6 @@ python check_models.py
 ```bash
 # 单次训练（3090 单卡 25 epoch 约 1~1.5 小时）
 python train.py --network b1_mbf --data /root/autodl-tmp/faces_webface_112x112
-
-# 分批串行跑（建议放 tmux 里）
-bash run_ablation.sh batch1 /root/autodl-tmp/faces_webface_112x112
-bash run_ablation.sh batch2 /root/autodl-tmp/faces_webface_112x112
-bash run_ablation.sh batch3 /root/autodl-tmp/faces_webface_112x112
 ```
 
 所有实验结束后会自动把指标追加到 `work_dirs/results.csv`（重点看 `cfp_fp`、`agedb_30` 及二者均值 `avg_hard`）。

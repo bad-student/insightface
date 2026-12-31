@@ -17,7 +17,7 @@ import numpy as np
 import torch
 from torch.utils.data import DataLoader
 
-from backbones import AVAILABLE_MODELS, get_model
+from backbones import AVAILABLE_MODELS, count_params_and_macs, get_model
 from dataset import build_train_dataset
 from eval.verification import Verifier
 from losses import ArcFaceHead
@@ -52,48 +52,6 @@ def cosine_warmup_lr(step: int, total_steps: int, warmup_steps: int, base_lr: fl
     progress = float(step - warmup_steps) / float(max(1, total_steps - warmup_steps))
     progress = min(max(progress, 0.0), 1.0)
     return min_lr + 0.5 * (base_lr - min_lr) * (1.0 + math.cos(math.pi * progress))
-
-
-def count_params_and_macs(model: torch.nn.Module) -> Dict[str, float]:
-    """零副作用统计参数量与 MACs（避免 thop 往 state_dict 注入 total_ops/total_params）。"""
-    params_m = sum(p.numel() for p in model.parameters()) / 1e6
-    total_macs = [0]
-    hooks = []
-
-    def conv2d_hook(m: torch.nn.Conv2d, _inp, out):
-        _, c_out, h_out, w_out = out.shape
-        k_h, k_w = m.kernel_size
-        total_macs[0] += h_out * w_out * c_out * (m.in_channels // m.groups) * k_h * k_w
-
-    def conv1d_hook(m: torch.nn.Conv1d, _inp, out):
-        _, c_out, l_out = out.shape
-        total_macs[0] += l_out * c_out * (m.in_channels // m.groups) * m.kernel_size[0]
-
-    def linear_hook(m: torch.nn.Linear, _inp, _out):
-        total_macs[0] += m.in_features * m.out_features
-
-    for m in model.modules():
-        if isinstance(m, torch.nn.Conv2d):
-            hooks.append(m.register_forward_hook(conv2d_hook))
-        elif isinstance(m, torch.nn.Conv1d):
-            hooks.append(m.register_forward_hook(conv1d_hook))
-        elif isinstance(m, torch.nn.Linear):
-            hooks.append(m.register_forward_hook(linear_hook))
-
-    was_training = model.training
-    model.eval()
-    try:
-        device = next(model.parameters()).device
-        dummy = torch.randn(1, 3, 112, 112, device=device)
-        with torch.no_grad():
-            model(dummy)
-    finally:
-        for h in hooks:
-            h.remove()
-        if was_training:
-            model.train()
-
-    return {"params_m": params_m, "flops_m": total_macs[0] / 1e6}
 
 
 def append_results_csv(csv_path: str, row: Dict[str, object]) -> None:
@@ -218,6 +176,7 @@ def main():
             scaler.scale(loss).backward()
             scaler.unscale_(optimizer)
             torch.nn.utils.clip_grad_norm_(backbone.parameters(), max_norm=5.0)
+            torch.nn.utils.clip_grad_norm_(head.parameters(), max_norm=5.0)
             scaler.step(optimizer)
             scaler.update()
 
